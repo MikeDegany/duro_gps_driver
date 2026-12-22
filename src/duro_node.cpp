@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <cmath>
+#include <ctime>
 #include <memory>
 
 // ros headers
@@ -37,6 +38,7 @@
 
 // include folder headers
 #include "duro_gps_driver/UTM.h"
+#include "duro_gps_driver/device_clock.hpp"
 #include "duro_gps_driver/fake_orientation.hpp"
 
 rclcpp::Node::SharedPtr node;
@@ -92,6 +94,7 @@ bool publish_odom_messages;
 bool publish_tf;
 float x_coord_offset, y_coord_offset;
 float z_coord_exact_height;
+bool use_device_time = true; // stamp messages with the time of measurement instead of the time of arrival
 
 // SBP variables
 static sbp_msg_callbacks_node_t pos_ll_callback_node;
@@ -101,6 +104,7 @@ static sbp_msg_callbacks_node_t imu_callback_node;
 static sbp_msg_callbacks_node_t imu_aux_callback_node;
 static sbp_msg_callbacks_node_t mag_callback_node;
 static sbp_msg_callbacks_node_t time_callback_node;
+static sbp_msg_callbacks_node_t utc_callback_node;
 static sbp_msg_callbacks_node_t vel_ned_cov_callback_node;
 static sbp_msg_callbacks_node_t baseline_callback_node;
 sbp_state_t sbp_state;
@@ -118,6 +122,56 @@ bool first_run_tf_static = true;
 bool first_run_orientation = true;
 double z_coord_start = 0.0;
 geometry_msgs::msg::PoseStamped start_pose;
+
+// Time stamps
+duro_gps_driver::DeviceClock imu_clock, mag_clock, gps_clock;
+const int64_t GPS_EPOCH_UNIX_S = 315964800;       // 1980-01-06 00:00:00 UTC
+const int64_t MAX_FIX_DELAY_NS = 50000000;        // a fix normally arrives 10-50 ms after its epoch
+int64_t leap_seconds = 18;                        // GPS - UTC; updated from MSG_UTC_TIME
+int64_t gps_epoch_ns = 0;                         // latest MSG_GPS_TIME as unix time, without leap seconds
+u32 gps_epoch_tow = 0;
+bool gps_epoch_valid = false;
+
+/*
+* Time at which an IMU or magnetometer sample was measured, in host time.
+* The two highest bits of tow tell what it counts from: 0 start of the GPS week, 1 start-up of the device,
+* 2 unknown, 3 last PPS. The device clock can be converted for the first two, otherwise use the time of arrival.
+*/
+rclcpp::Time sample_stamp(duro_gps_driver::DeviceClock &clock, u32 tow, u8 tow_f)
+{
+  const rclcpp::Time arrival = node->now();
+  if (!use_device_time || (tow >> 30) > 1)
+  {
+    return arrival;
+  }
+  const int64_t device_ns = int64_t(tow & 0x3FFFFFFF) * 1000000 + int64_t(tow_f) * 1000000 / 256;
+  return rclcpp::Time(clock.toHost(device_ns, arrival.nanoseconds()), arrival.get_clock_type());
+}
+
+/*
+* Time of a navigation solution. MSG_GPS_TIME precedes the solution messages of the same epoch and has the same tow.
+* If the host clock does not agree with GPS time (e.g. no NTP), convert to host time so that the stamp
+* still matches the other sensors; it is then late by the shortest delay.
+*/
+rclcpp::Time solution_stamp(u32 tow)
+{
+  const rclcpp::Time arrival = node->now();
+  if (!use_device_time || !gps_epoch_valid || tow != gps_epoch_tow)
+  {
+    return arrival;
+  }
+  const int64_t utc_ns = gps_epoch_ns - leap_seconds * 1000000000;
+  const int64_t host_ns = gps_clock.toHost(utc_ns, arrival.nanoseconds());
+  const int64_t delay_ns = gps_clock.offset();
+  if (delay_ns >= 0 && delay_ns <= MAX_FIX_DELAY_NS)
+  {
+    return rclcpp::Time(utc_ns, arrival.get_clock_type());
+  }
+  RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 60000,
+                       "Host clock and GPS time differ by about %.3f s; GPS solutions are stamped in host time",
+                       delay_ns * 1e-9);
+  return rclcpp::Time(host_ns, arrival.get_clock_type());
+}
 
 void setup_socket()
 {
@@ -183,7 +237,8 @@ void pos_ll_callback(u16 sender_id, u8 len, u8 msg[], void *context)
 {
   msg_pos_llh_t *latlonmsg = (msg_pos_llh_t *)msg;
   // navsatfix (latlon) message over ROS
-  navsatfix_msg.header.stamp = node->now();
+  const rclcpp::Time stamp = solution_stamp(latlonmsg->tow);
+  navsatfix_msg.header.stamp = stamp;
   navsatfix_msg.header.frame_id = gps_receiver_frame;
 
   int ins_mode = (latlonmsg->flags & INS_MODE_MASK) >> INS_MODE_POSITION; // INS mode seems to remain 0...
@@ -210,23 +265,23 @@ void pos_ll_callback(u16 sender_id, u8 len, u8 msg[], void *context)
     double x = 0, y = 0;
     coordinate_transition.LatLonToUTMXY(latlonmsg->lat, latlonmsg->lon, x, y);
 
-    odom_msg.header.stamp = node->now();
+    odom_msg.header.stamp = stamp;
     odom_msg.header.frame_id = utm_frame;
     odom_msg.child_frame_id = gps_receiver_frame;
     // odom_msg.pose.pose.position.x = x;
     // odom_msg.pose.pose.position.y = y;
     odom_msg.pose.pose.position.z = latlonmsg->height;
 
-    pose_msg.header.stamp = node->now();
+    pose_msg.header.stamp = stamp;
     pose_msg.header.frame_id = utm_frame;
     pose_msg.pose.position.x = x;
     pose_msg.pose.position.y = y;
 
-    pose_dual_heading_msg.header.stamp = node->now();
+    pose_dual_heading_msg.header.stamp = stamp;
     pose_dual_heading_msg.header.frame_id = utm_frame;
 
 
-    t.header.stamp = node->get_clock()->now();
+    t.header.stamp = stamp;
     t.header.frame_id = tf_frame_id;
     t.child_frame_id = tf_child_frame_id;
 
@@ -439,18 +494,42 @@ void orientation_callback(u16 sender_id, u8 len, u8 msg[], void *context)
 void time_callback(u16 sender_id, u8 len, u8 msg[], void *context)
 {
   msg_gps_time_t *time_gps = (msg_gps_time_t *)msg;
+  gps_epoch_ns = (GPS_EPOCH_UNIX_S + int64_t(time_gps->wn) * 604800) * 1000000000 +
+                 int64_t(time_gps->tow) * 1000000 + time_gps->ns_residual;
+  gps_epoch_tow = time_gps->tow;
+  gps_epoch_valid = (time_gps->flags & 0x7) != 0; // time source, 0: none
   time_ref_msg.header.frame_id = "ros_time_frame";
   time_ref_msg.header.stamp = node->now();
 
-  //rounded msec + residual nsec -> truncated sec + remainder nsec
-  long long int towtemp = time_gps->tow % 1000;
-  long long int ttemp = (towtemp * 1000000 + time_gps->ns_residual) % 1000000000;
-  time_ref_msg.time_ref.nanosec = ttemp;
-  time_ref_msg.time_ref.sec = time_gps->tow / 1000 + time_gps->wn * 604800 + 315964782; 
+  const int64_t utc_ns = gps_epoch_ns - leap_seconds * 1000000000;
+  time_ref_msg.time_ref = rclcpp::Time(utc_ns);
   time_ref_msg.source = "gps_duro";
-  diff_msg.data = (time_ref_msg.header.stamp.sec - time_ref_msg.time_ref.sec) + (time_ref_msg.header.stamp.nanosec - time_ref_msg.time_ref.nanosec) % 1000000000 * 1e-9;
+  // Time of arrival minus GPS time (as UTC), in seconds
+  diff_msg.data = (rclcpp::Time(time_ref_msg.header.stamp).nanoseconds() - utc_ns) * 1e-9;
   time_ref_pub->publish(time_ref_msg);
   time_diff_pub->publish(diff_msg);
+}
+
+/*
+* The difference between GPS time and UTC (leap seconds) follows from the UTC time of the same epoch.
+*/
+void utc_callback(u16 sender_id, u8 len, u8 msg[], void *context)
+{
+  msg_utc_time_t *utc = (msg_utc_time_t *)msg;
+  // flags bits 0-2: time source, bits 3-4: source of the UTC offset (0: factory default)
+  if (!gps_epoch_valid || utc->tow != gps_epoch_tow || (utc->flags & 0x7) == 0 || ((utc->flags >> 3) & 0x3) == 0)
+  {
+    return;
+  }
+  struct tm date = {};
+  date.tm_year = utc->year - 1900;
+  date.tm_mon = utc->month - 1;
+  date.tm_mday = utc->day;
+  date.tm_hour = utc->hours;
+  date.tm_min = utc->minutes;
+  date.tm_sec = utc->seconds;
+  const int64_t utc_ns = int64_t(timegm(&date)) * 1000000000 + utc->ns;
+  leap_seconds = std::llround((gps_epoch_ns - utc_ns) * 1e-9);
 }
 
 void vel_ned_cov_callback(u16 sender_id, u8 len, u8 msg[], void *context)
@@ -519,7 +598,7 @@ void imu_callback(u16 sender_id, u8 len, u8 msg[], void *context)
   if (linear_acc_conf > 0)
   {
     msg_imu_raw_t *imumsg = (msg_imu_raw_t *)msg;
-    imu_msg.header.stamp = node->now();
+    imu_msg.header.stamp = sample_stamp(imu_clock, imumsg->tow, imumsg->tow_f);
     imu_msg.header.frame_id = imu_frame;
     imu_msg.linear_acceleration.x = double(imumsg->acc_x) / linear_acc_conf * G_TO_M_S2;
     imu_msg.linear_acceleration.y = double(imumsg->acc_y) / linear_acc_conf * G_TO_M_S2;
@@ -616,7 +695,7 @@ void imu_aux_callback(u16 sender_id, u8 len, u8 msg[], void *context)
 void mag_callback(u16 sender_id, u8 len, u8 msg[], void *context)
 {
   msg_mag_raw_t *magmsg = (msg_mag_raw_t *)msg;
-  mag_msg.header.stamp = node->now();
+  mag_msg.header.stamp = sample_stamp(mag_clock, magmsg->tow, magmsg->tow_f);
   mag_msg.header.frame_id = imu_frame;
 
   mag_msg.magnetic_field.x = magmsg->mag_x * 1e-6; // Magnetic field in the body frame X axis [microteslas]
@@ -650,6 +729,7 @@ int main(int argc, char * argv[])
   node->declare_parameter<std::string>("tf_frame_id", "map");
   node->declare_parameter<std::string>("tf_child_frame_id", "gps");
   node->declare_parameter<bool>("zero_based_pose", false);
+  node->declare_parameter<bool>("use_device_time", true);
   node->declare_parameter<bool>("baseline_orientation", false); // dual antenna heading
   node->declare_parameter<bool>("publish_fake_orientation", true);
   node->declare_parameter<bool>("publish_imu_messages", true);
@@ -671,6 +751,7 @@ int main(int argc, char * argv[])
   node->get_parameter("tf_frame_id", tf_frame_id); 
   node->get_parameter("tf_child_frame_id", tf_child_frame_id); 
   node->get_parameter("zero_based_pose", zero_based_pose); 
+  node->get_parameter("use_device_time", use_device_time);
   node->get_parameter("baseline_orientation", baseline_orientation);
   node->get_parameter("publish_fake_orientation", publish_fake_orientation);
   node->get_parameter("publish_imu_messages", publish_imu_messages);
@@ -725,6 +806,7 @@ int main(int argc, char * argv[])
   sbp_register_callback(&sbp_state, SBP_MSG_IMU_AUX, imu_aux_callback, NULL, &imu_aux_callback_node);
   sbp_register_callback(&sbp_state, SBP_MSG_MAG_RAW, mag_callback, NULL, &mag_callback_node);
   sbp_register_callback(&sbp_state, SBP_MSG_GPS_TIME, time_callback, NULL, &time_callback_node);
+  sbp_register_callback(&sbp_state, SBP_MSG_UTC_TIME, utc_callback, NULL, &utc_callback_node);
   sbp_register_callback(&sbp_state, SBP_MSG_VEL_NED_COV, vel_ned_cov_callback, NULL, &vel_ned_cov_callback_node);
   if(baseline_orientation){
     sbp_register_callback(&sbp_state, SBP_MSG_BASELINE_HEADING, baseline_callback, NULL, &baseline_callback_node);

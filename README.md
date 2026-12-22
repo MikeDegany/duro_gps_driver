@@ -13,6 +13,7 @@
       - [`ROS2` install](#ros2-install)
   - [Settings](#settings)
   - [Run](#run)
+  - [Time stamps](#time-stamps)
   - [Topics](#topics)
   - [Example rosbag](#example-rosbag)
   - [Further reading](#further-reading)
@@ -88,6 +89,13 @@ ros2 launch duro_gps_driver duro_example.launch.py
 ros2 launch duro_gps_driver duro_example.launch.xml
 roslaunch duro_ros duro_example.launch
 ```
+
+## Time stamps
+By default messages are stamped with the time at which the Duro measured them, not the time at which they arrived:
+- `imu` and `mag`: the device's own clock, converted to host time. This also works without a GPS fix.
+- `navsatfix`, `odom`, `current_pose` and TF: the GPS time of the solution (as UTC). If the host clock does not agree with GPS time, they are converted to host time instead and a warning is shown.
+
+Set the `use_device_time` parameter to `false` to stamp messages at arrival. `time_diff` is the time of arrival minus GPS time.
 
 ## Topics
 `duro_ros duronode` publishes the following topics and [types]:

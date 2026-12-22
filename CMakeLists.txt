@@ -58,4 +58,9 @@ install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_device_clock test/test_device_clock.cpp)
+endif()
+
 ament_package()

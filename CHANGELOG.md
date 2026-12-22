@@ -6,6 +6,8 @@ All notable changes to the driver will be documented in this file.
 
 ### Changed
 
+- Messages are stamped with the time of measurement instead of the time of arrival (`use_device_time`)
+- Fixed `time_diff`, which was wrong by about 0.3 s or more when its nanosecond difference was negative
 - Fixed IMU accelerations (m/s^2) and rotational velocity (rad/sec) bug
 
 ### Added
